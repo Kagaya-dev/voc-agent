@@ -1,0 +1,67 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: voc-pg
+    environment:
+      POSTGRES_USER: voc
+      POSTGRES_PASSWORD: voc
+      POSTGRES_DB: voc
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voc -d voc"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  api:
+    build: .
+    container_name: voc-api
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: &agent-env
+      DATABASE_URL: postgresql://voc:voc@db:5432/voc
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      # 容器里的 127.0.0.1 指向容器自己，模型网关要在宿主上：用 host.docker.internal
+      DEEPSEEK_BASE_URL: ${DOCKER_LLM_BASE_URL:-http://host.docker.internal:3425/v1}
+      REVIEWS_PARQUET: /app/data/reviews.parquet
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./reports:/app/reports
+    restart: unless-stopped
+
+  # 同一个镜像，换 command：长任务不占 HTTP 连接，崩了从 jobs 表继续取
+  worker:
+    build: .
+    container_name: voc-worker
+    # worker 不开 HTTP，镜像内的 /api/health 探针不适用
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *agent-env
+      WORKER_CONCURRENCY: "2"
+      WORKER_POLL_S: "0.3"
+      WORKER_LEASE_S: "300"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["python", "scripts/worker.py"]
+    volumes:
+      - ./data:/app/data
+      - ./reports:/app/reports
+    restart: unless-stopped
+
+volumes:
+  pgdata:

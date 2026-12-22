@@ -19,6 +19,10 @@ import json
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from voc_agent.rootcause import action_for_root, root_for  # noqa: E402
 
 # aspect 级默认可执行性（没单独配置的细分子类用它兜底）
 EXEC_W = {
@@ -48,6 +52,7 @@ EXEC_BY_SUB = {
     ("材质/手感", "整体品质下滑"): 0.5,     # 换料/换厂/恢复原配方
     ("材质/手感", "手感粗糙"): 0.6,        # 后整理工艺调整
     ("材质/手感", "化学处理"): 0.5,        # 工艺变更
+    ("材质/手感", "皮肤过敏"): 0.4,        # 换低敏材料，慢但必须做
     # 耐久：开线是同供应商下批可改；撕裂要换料
     ("耐久/开线/变形", "开线脱线"): 0.9,
     ("耐久/开线/变形", "撕裂破损"): 0.6,
@@ -66,11 +71,14 @@ EXEC_BY_SUB = {
     ("颜色/色差", "同款不同批色差"): 0.5,
     ("颜色/色差", "发错颜色"): 0.7,
     # 做工
-    ("做工/细节", "走线线头"): 0.9,
-    ("做工/细节", "腰头松紧带"): 0.7,
+    ("做工/细节", "线头"): 0.9,
+    ("做工/细节", "侧缝位置/走线歪"): 0.8,
+    ("做工/细节", "弹力带失效"): 0.6,
     ("做工/细节", "左右不对称"): 0.6,
-    # 舒适度
-    ("舒适度/勒痕", "勒痕"): 0.6,
+    # 舒适度：方向相反，成本也完全不同
+    ("舒适度/勒痕", "勒痕/过紧"): 0.6,
+    ("舒适度/勒痕", "缝线硌人"): 0.7,
+    ("舒适度/勒痕", "松垮/无弹力"): 0.5,
     ("舒适度/勒痕", "刺痒"): 0.5,
     ("舒适度/勒痕", "闷热"): 0.3,
 }
@@ -102,22 +110,26 @@ ACTION_BY_SUB = {
     ("材质/手感", "面料过薄"): "实测克重对照宣称值；把真实克重写进五点；低于同价位竞品时先管预期，再谈换料",
     ("材质/手感", "手感粗糙"): "改后整理工艺（柔软/丝光）；描述加『首次洗涤后更柔软』降低预期落差",
     ("材质/手感", "化学处理"): "确认后整理工艺与残留合规；描述明示处理方式，避免『化学味/不吸汗』联想",
+    ("材质/手感", "皮肤过敏"): "乳胶/染料过敏是安全问题：核对弹力带与染料成分，换低敏材料；listing 标清材质",
     ("耐久/开线/变形", "开线脱线"): "查车缝密度/回针/线材；锁定差评集中批次抽检；要求工厂加严缝制 QC",
-    ("耐久/开线/变形", "撕裂破损"): "查面料强力与接缝牢度（抓拉测试）；多为克重或织法问题，需换料或改结构",
+    ("耐久/开线/变形", "撕裂破损"): "抓接缝用力拉，看是线断还是布破——线断=车缝问题，布破=面料问题",
     ("耐久/开线/变形", "洗后变形"): "查定型与缩率；洗标加不可烘干；出厂前预缩",
     ("描述/标注不符", "成分不符"): "核对成分标注与实物（100% 棉 vs 混纺），立刻改正 listing；合规风险，最高优先",
     ("描述/标注不符", "图片与实物不符"): "换实物平铺图，去掉渲染图；标题/五点写清实际配色与件数",
     ("描述/标注不符", "发错款式"): "核对变体与仓内 SKU 映射，修正错发；检查混色/混款装分拣",
     ("描述/标注不符", "数量不符"): "核对包装数量与 listing；检查装箱单与拣货",
     ("颜色/色差", "实物与图不符"): "换实物平铺图，去掉渲染图；深色款加色差提示",
-    ("颜色/色差", "同款不同批色差"): "核对染缸号与批次留样；同批混发前先比对色卡",
+    ("颜色/色差", "同款不同批色差"): "把新旧两批放一起拍照比对，色差明显就分开卖",
     ("颜色/色差", "发错颜色"): "查混色装分拣逻辑与变体映射；包装上加颜色标识",
-    ("做工/细节", "走线线头"): "查剪线工序与针距；把线头列入出货全检",
-    ("做工/细节", "腰头松紧带"): "查腰头弹力衰减与包边工艺；加抽检项（拉伸回复率）",
-    ("做工/细节", "左右不对称"): "查裁片与对位工装；加对称度 QC 检查项",
-    ("舒适度/勒痕", "勒痕"): "放松腰头/腿口弹力，或改宽边设计；尺码建议里提示",
-    ("舒适度/勒痕", "刺痒"): "查标签位置与缝份朝向；改印标；必要时换更柔软的面料",
-    ("舒适度/勒痕", "闷热"): "确认透气率；描述明确适用季节与场景",
+    ("做工/细节", "线头"): "查剪线工序与针距；把线头列入出货全检",
+    ("做工/细节", "弹力带失效"): "抽 5 件，腰头拉开再松手，看回不回弹；不回弹就换弹力带供应商",
+    ("做工/细节", "侧缝位置/走线歪"): "平铺看侧缝在不在正侧面、起针点对不对；歪了查裁片对位",
+    ("做工/细节", "左右不对称"): "两件对叠看左右差多少；差了查裁片和工装",
+    ("舒适度/勒痕", "勒痕/过紧"): "放松腰头/腿口弹力，或改宽边设计；尺码建议里提示",
+    ("舒适度/勒痕", "松垮/无弹力"): "不是放松是加强：换宽弹力带/加密橡筋；核对有没有被降配",
+    ("舒适度/勒痕", "缝线硌人"): "翻到里面看缝份多厚、朝哪边；改包缝或压平缝",
+    ("舒适度/勒痕", "刺痒"): "查标签位置和缝份朝向；改印标；不行换更软的面料",
+    ("舒适度/勒痕", "闷热"): "确认透气率；描述写清适用季节与场景",
 }
 
 
@@ -208,6 +220,21 @@ def main() -> None:
     blocks.sort(key=lambda x: (-x["score"], -x["n"]))
     plain_rank = {b["aspect"]: i for i, b in enumerate(sorted(blocks, key=lambda x: -x["score_plain"]), 1)}
 
+    # 根因层：把「现象分类」重新聚合成「卖家要改的那件事」
+    R: dict = defaultdict(lambda: {"n": 0, "sev": 0.0, "score": 0.0, "subs": {}, "ev": []})
+    for (aspect, sub), s in subs.items():
+        r = R[root_for(aspect, sub)]
+        r["n"] += s["n"]
+        r["sev"] += s["avg_sev"] * s["n"]
+        r["score"] += s["score"]
+        r["subs"][f"{aspect}·{sub}"] = s["n"]
+        r["ev"].extend(s["ev"][:1])
+    roots = sorted(
+        ({"root": k, "avg_sev": v["sev"] / v["n"], **v} for k, v in R.items()),
+        key=lambda x: -x["score"],
+    )
+    total_points = sum(r["n"] for r in roots) or 1
+
     all_asins = {r["asin"] for r in rows if r.get("asin")}
     all_ts = [int(r["ts"]) for r in rows if r.get("ts")]
     now = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
@@ -246,14 +273,27 @@ def main() -> None:
             L.append("")
         L.append("")
 
-    L += ["## 二、明细全表（按优先级）", "",
+    L += ["## 二、根因视图（改一件事，能消掉多少抱怨）", "",
+          "分类是按「现象」切的，但你的动作是按「根因」走的；同一个根因会被切进好几个分类，各自都不起眼。", "",
+          "| # | 根因 | 次数 | 均严重度 | 占比 | 拆自 |",
+          "|---|---|---|---|---|---|"]
+    for i, r in enumerate(roots[:6], 1):
+        src = "、".join(f"{k}×{v}" for k, v in sorted(r["subs"].items(), key=lambda kv: -kv[1])[:3])
+        L.append(f"| {i}. {r['root']} | **{r['n']}** | {r['avg_sev']:.1f} | "
+                 f"{100.0 * r['n'] / total_points:.1f}% | {src} |")
+    L += ["", "**对应动作**：", ""]
+    for r in roots[:4]:
+        L.append(f"- **{r['root']}**（{r['n']} 次）：{action_for_root(r['root'])}")
+    L.append("")
+
+    L += ["## 三、明细全表（按优先级）", "",
           "| # | 痛点 | 细分 | 次数 | 均严重度 | 可执行性 | 优先级分 |",
           "|---|---|---|---|---|---|---|"]
     flat = sorted(subs.values(), key=lambda s: -s["score"])
     for i, s in enumerate(flat, 1):
         L.append(f"| {i} | {s['aspect']} | {s['sub']} | {s['n']} | {s['avg_sev']:.1f} | {s['exec']:.1f} | {s['score']:.1f} |")
 
-    L += ["", "## 三、排序稳健性（去掉可执行性会怎样）", "",
+    L += ["", "## 四、排序稳健性（去掉可执行性会怎样）", "",
           "| 块 | 纯频次×严重度 | 名次(纯) | 加可执行性 | 名次(加权) | 谁在主导 |",
           "|---|---|---|---|---|---|"]
     for i, b in enumerate(blocks, 1):
@@ -275,7 +315,7 @@ def main() -> None:
         todo_path.parent.mkdir(parents=True, exist_ok=True)
         todo_path.write_text("\n".join(T), encoding="utf-8")
 
-    L += ["## 四、方法与局限", "",
+    L += ["## 五、方法与局限", "",
           "- **抽样**：按 helpful_vote 排序 + 近 N 个月时间窗；**不是全量**",
           "- **归因**：LLM 受控 aspect + 白名单 sub_issue + evidence 逐字连续校验",
           "- **可执行性**：按“动作”给系数（`EXEC_BY_SUB`），是人工判断、可调，非客观事实",
@@ -285,6 +325,37 @@ def main() -> None:
 
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(L), encoding="utf-8")
+
+    # 给 Agent 消费的结构化摘要（报告给人看，JSON 给程序看）
+    summary = {
+        "asin": args.parent_asin,
+        "sample": {
+            "reviews": len(rows),
+            "points": sum(b["n"] for b in blocks),
+            "variants": len(all_asins),
+            "skipped_non_product": skipped,
+            "span": [min(all_ts), max(all_ts)] if all_ts else [],
+            "todo_manual_review": len(todo),
+        },
+        "blocks": [
+            {"aspect": b["aspect"], "n": b["n"], "score": round(b["score"], 1),
+             "avg_sev": round(b["avg_sev"], 2),
+             "subs": [{"sub": s["sub"], "n": s["n"], "score": round(s["score"], 1)}
+                      for s in b["subs"][:5]]}
+            for b in blocks[:8]
+        ],
+        "roots": [
+            {"root": r["root"], "n": r["n"],
+             "pct": round(100.0 * r["n"] / total_points, 1),
+             "action": action_for_root(r["root"])}
+            for r in roots[:6]
+        ],
+        "report": str(out).replace("\\", "/"),
+    }
+    out.with_suffix(".json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
     print(f"报告：{out}")
     if todo:
         print(f"待复核：{todo_path}（{len(todo)} 条）")
