@@ -36,3 +36,4 @@ Thumbs.db
 logs/
 .shots/
 tmp/
+web/tsconfig.tsbuildinfo
