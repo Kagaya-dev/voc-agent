@@ -1,6 +1,7 @@
 # 把差评变成改版动作：亚马逊 VOC 归因 Agent（服务化版）
 
-[![tests](https://img.shields.io/badge/tests-8%20passed-brightgreen)](tests/)
+[![ci](https://github.com/Kagaya-dev/voc-agent/actions/workflows/ci.yml/badge.svg?branch=feat/ingest-and-stats)](https://github.com/Kagaya-dev/voc-agent/actions/workflows/ci.yml)
+[![tests](https://img.shields.io/badge/tests-15%20passed-brightgreen)](tests/)
 [![python](https://img.shields.io/badge/python-3.12-blue)](pyproject.toml)
 [![stack](https://img.shields.io/badge/FastAPI%20%2B%20LangGraph%20%2B%20Postgres%20%2B%20React-4b5563)](#技术栈)
 
