@@ -1,0 +1,17 @@
+# 构建上下文要小：数据、缓存、依赖、产物都不进镜像
+.git
+.gitignore
+.dockerignore
+data
+reports
+docs
+tests
+web/node_modules
+web/dist
+.venv
+**/__pycache__
+**/*.pyc
+.env
+*.log
+.ruff_cache
+.pytest_cache
