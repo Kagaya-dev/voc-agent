@@ -151,6 +151,7 @@ def _handle_resume(job_id: str, p: dict) -> None:
     st = app.invoke(Command(resume={"approved": p["approved"], "note": p.get("note", "")}), cfg)
     _persist(run_id, asin, st, limit=p.get("limit", 120),
              ask_human=bool(st.get("__interrupt__")))
+    _maybe_writeback(run_id, st)
     pg.update_job(job_id, progress=100)
 
 
@@ -209,6 +210,25 @@ def _persist(run_id: str, asin: str, st: dict, *, limit: int, ask_human: bool) -
 
     pg.audit("worker", f"run.{status}", "run", run_id,
              {"hops": st.get("hops"), "tokens": cost.get("total")})
+
+
+def _maybe_writeback(run_id: str, st: dict) -> None:
+    """审批通过并执行后，可选地自动写回（默认关）。
+
+    为什么不默认开：写回是**有副作用**的一步，只有在明确配置了适配器和模式时
+    才该自动发生。演示/开发环境默认 dry-run，真实环境要 Owner 显式打开。
+    """
+    if os.getenv("WRITEBACK_ON_EXECUTE", "0") != "1" or not st.get("executed"):
+        return
+    try:
+        from voc_agent import writeback
+
+        summary = writeback.apply_run(run_id, actor="worker")
+        pg.audit("worker", "writeback.auto", "run", run_id,
+                 {"overall": summary["overall"], "mode": summary["mode"]})
+    except Exception as e:  # noqa: BLE001  自动写回失败不能把已完成的 run 判死
+        pg.audit("worker", "writeback.auto_failed", "run", run_id,
+                 {"error": f"{type(e).__name__}: {e}"[:300]})
 
 
 def _evidence_hit(asin: str, limit: int) -> float | None:

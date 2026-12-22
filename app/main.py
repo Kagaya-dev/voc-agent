@@ -100,20 +100,45 @@ class ApproveIn(BaseModel):
     note: str = ""
 
 
+class PasswordIn(BaseModel):
+    old: str = Field(..., min_length=1, max_length=200)
+    new: str = Field(..., min_length=1, max_length=200)
+
+
+class WritebackIn(BaseModel):
+    # 默认 dry-run：演示环境绝不悄悄写线上后台
+    dry_run: bool = True
+    adapter: str | None = None
+
+
 # ---------------------------------------------------------------- 认证
 @app.post("/api/auth/login")
 def login(body: LoginIn, response: Response) -> dict:
     candidates = pg.find_users_by_email(body.email)
+    # 锁定检查放在验密之前：锁了就不该继续花 scrypt 的 CPU，也不该因密码对错露出差异
+    for c in candidates:
+        st = pg.user_auth_state(c["id"]) or {}
+        if (st.get("lock_left_s") or 0) > 0:
+            mins = max(1, (st["lock_left_s"] + 59) // 60)
+            raise HTTPException(429, f"连续输错次数过多，请 {mins} 分钟后重试")
     ok = [u for u in candidates if u["is_active"] and auth.verify_password(body.password, u["password_hash"])]
     if body.tenant:
         ok = [u for u in ok if u["tenant_id"] == body.tenant]
     if not ok:
+        # 只对"真实存在且启用"的账号计数：不然随便编邮箱就能把别人锁死
+        for c in candidates:
+            if c["is_active"]:
+                pg.register_failed_login(c["id"], max_failed=auth.MAX_FAILED,
+                                         lock_minutes=auth.LOCK_MINUTES)
         # 不区分"用户不存在/密码错"，避免账号枚举
         raise HTTPException(401, "邮箱或密码不正确")
     if len(ok) > 1:
         raise HTTPException(409, "该邮箱在多个租户下，请指定 tenant")
     u = ok[0]
-    user = auth.User(id=u["id"], tenant_id=u["tenant_id"], email=u["email"], role=u["role"])
+    st = pg.user_auth_state(u["id"]) or {}
+    user = auth.User(id=u["id"], tenant_id=u["tenant_id"], email=u["email"],
+                     role=u["role"], token_version=int(st.get("token_version") or 0))
+    pg.reset_login_failures(user.id)
     pg.touch_login(user.id)
     token = auth.make_token(user)
     response.set_cookie(
@@ -129,6 +154,31 @@ def login(body: LoginIn, response: Response) -> dict:
 def logout(response: Response) -> dict:
     response.delete_cookie(auth.COOKIE, path="/")
     return {"ok": True}
+
+
+@app.post("/api/auth/logout-all")
+def logout_all(response: Response, user: auth.User = Depends(auth.current_user)) -> dict:
+    """踢掉"所有设备"：token_version +1，已签发 token 全部立刻作废。"""
+    v = pg.bump_token_version(user.id)
+    pg.audit(user.email, "auth.logout_all", "user", user.id, {"token_version": v})
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True, "token_version": v}
+
+
+@app.post("/api/auth/password")
+def change_password(body: PasswordIn,
+                    user: auth.User = Depends(auth.current_user)) -> dict:
+    row = pg.q1("SELECT password_hash FROM users WHERE id = %s", (user.id,))
+    if not row or not auth.verify_password(body.old, row["password_hash"]):
+        raise HTTPException(400, "原密码不正确")
+    try:
+        auth.validate_password(body.new)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    pg.set_password(user.id, auth.hash_password(body.new))
+    pg.audit(user.email, "auth.password", "user", user.id, {})
+    # 改密即吊销：别的设备上的会话立刻失效（token_version 已 +1）
+    return {"ok": True, "note": "密码已更新，其他设备需重新登录"}
 
 
 @app.get("/api/auth/me")
@@ -239,6 +289,50 @@ def get_job(job_id: str, user: auth.User = Depends(auth.current_user)) -> dict:
     if not job:
         raise HTTPException(404, "job 不存在")
     return job
+
+
+# ---------------------------------------------------------------- 写回（执行层）
+@app.post("/api/runs/{run_id}/writeback")
+def writeback_run(run_id: str, body: WritebackIn,
+                  user: auth.User = Depends(auth.require("operator"))) -> dict:
+    """把已批准的动作写回（默认 dry-run）。幂等：重复调用不会写两遍。"""
+    from voc_agent import writeback
+
+    with pg.tenant(user.tenant_id):
+        run = pg.get_run(run_id)
+    if not run:
+        raise HTTPException(404, "run 不存在")
+    if run["status"] not in ("executed", "done", "awaiting_approval"):
+        raise HTTPException(409, f"当前状态 {run['status']} 不能写回")
+    try:
+        return writeback.apply_run(run_id, tenant_id=user.tenant_id,
+                                   adapter_name=body.adapter,
+                                   dry_run=body.dry_run, actor=user.email)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/runs/{run_id}/writeback")
+def list_writeback(run_id: str,
+                   user: auth.User = Depends(auth.current_user)) -> list[dict]:
+    with pg.tenant(user.tenant_id):
+        if not pg.get_run(run_id):
+            raise HTTPException(404, "run 不存在")
+        return pg.writebacks_for_run(run_id)
+
+
+@app.post("/api/runs/{run_id}/rollback")
+def rollback_run(run_id: str,
+                 user: auth.User = Depends(auth.require("owner"))) -> dict:
+    """回滚只给 owner：撤销线上改动比发起改动危险得多。"""
+    from voc_agent import writeback
+
+    with pg.tenant(user.tenant_id):
+        if not pg.get_run(run_id):
+            raise HTTPException(404, "run 不存在")
+    return writeback.rollback_run(run_id, tenant_id=user.tenant_id, actor=user.email)
 
 
 # ---------------------------------------------------------------- 动作 / 审计

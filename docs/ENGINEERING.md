@@ -133,3 +133,30 @@ reaper     → UPDATE jobs SET status='queued' WHERE status='running'
 > 服务化后我用压测抓了四个 bug——时间戳时区、僵尸任务、同 ASIN 竞态、阻塞计数；
 > 评测上做了 30 条盲标 golden set，top-1 66.7%、macro-F1 0.472，证据命中率 98%。
 > 我知道它哪里不行：执行端还是改版单、回看不是 A/B、只有一个品类。
+
+## 7. 写回层：最危险的一步怎么做得不危险
+
+「执行」在企业里是**唯一不可撤销的失误来源**（改错了 listing = 真实损失）。所以：
+
+- **适配器把"写什么"和"怎么写"分开**：`WritebackAdapter` 协议（read_before / write / rollback），
+  现在只有 `FakeAmazonAdapter`；接 SP-API / 领星 ERP 只加一个类，上层调用不动。
+- **默认不写**：`WRITEBACK_MODE` 不是 `apply` 就只出改版单；接口 `dry_run` 默认 `true`。
+  默认安全比"记得传参数"可靠。
+- **幂等靠库不靠人**：`idempotency_key = "<run>:<action>"` + UNIQUE；重复点/重试只落一条。
+  写过的状态（applied / rolled_back / dry_run）再点就 `skipped`。
+- **回滚靠快照**：写之前 `read_before` 存进 `before_snapshot`；回滚只认"自己的 external_id + 有快照"，
+  别家的 id 一律 `failed`——你没法撤别人的改动。
+- **权限分级**：写回是 `operator`，回滚是 `owner`。撤销线上改动比发起更危险。
+- **审计**：`writeback.apply` / `writeback.rollback` 都进 `audit_log`，带 actor 和统计。
+
+实测链路：dry-run（2 条，`overall=dry_run`）→ 重复调用（`skipped=2`）→ 写沙箱（`overall=applied`，external `sbx-*`）
+→ 回滚（2 条 `rolled_back`）→ `runs.writeback_status` 一路可见（视图 `v_run_summary` 里加了这一列与 `writebacks_n`）。
+
+## 8. 会话安全：吊销、锁定、密码策略
+
+- JWT 里带 `tv`（token version）：`users.token_version` 一加，所有旧令牌立刻 401——这就是"踢下线"。
+  改密码 / logout-all 都走这条路。
+- 连续失败 5 次锁 15 分钟；**第 5 次失败当场置锁**，所以响应仍是 401，第 6 次才 429。
+  写测试时容易想当然写成"第 5 次 429"，那是错的。
+- 密码 ≥ 8 位，由 `app/auth.py::validate_password` 守；改密要验旧密码。
+- 没做：SSO/SCIM、双因素、登录异常风控——这是"中小企业够用"，不是"大厂够用"。
