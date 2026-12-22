@@ -501,3 +501,86 @@ def list_users() -> list[dict]:
 
 def set_user_active(user_id: str, active: bool) -> None:
     x("UPDATE users SET is_active = %s WHERE id = %s", (active, user_id))
+
+
+# ---------------------------------------------------------------- 会话吊销 / 登录锁定
+def user_auth_state(user_id: str) -> dict | None:
+    return q1("""SELECT token_version, is_active, failed_attempts, locked_until,
+                        extract(epoch FROM (locked_until - now()))::int AS lock_left_s
+                 FROM users WHERE id = %s""", (user_id,))
+
+
+def bump_token_version(user_id: str) -> int:
+    """+1 即让该用户**全部**已签发 token 失效（改密/踢下线/停用）。"""
+    row = q1("""UPDATE users SET token_version = token_version + 1
+                WHERE id = %s RETURNING token_version""", (user_id,))
+    return int(row["token_version"]) if row else 0
+
+
+def register_failed_login(user_id: str, *, max_failed: int, lock_minutes: int) -> dict:
+    """连错计数：达到阈值就锁一段时间。返回锁定后的状态。
+
+    一条 UPDATE 完成"计数 + 判阈值 + 置锁定"，避免并发下两次失败都读到 4 然后都放过。
+    """
+    row = q1("""UPDATE users
+                   SET failed_attempts = failed_attempts + 1,
+                       locked_until = CASE WHEN failed_attempts + 1 >= %s
+                                           THEN now() + make_interval(mins => %s)
+                                           ELSE locked_until END
+                 WHERE id = %s
+                 RETURNING failed_attempts, locked_until,
+                           extract(epoch FROM (locked_until - now()))::int AS lock_left_s""",
+             (max_failed, lock_minutes, user_id))
+    return row or {}
+
+
+def reset_login_failures(user_id: str) -> None:
+    x("""UPDATE users SET failed_attempts = 0, locked_until = NULL
+         WHERE id = %s""", (user_id,))
+
+
+def set_password(user_id: str, password_hash: str) -> None:
+    """改密同时吊销旧 token：密码换了，旧会话必须失效。"""
+    x("""UPDATE users SET password_hash = %s, token_version = token_version + 1,
+                        failed_attempts = 0, locked_until = NULL
+         WHERE id = %s""", (password_hash, user_id))
+
+
+# ---------------------------------------------------------------- 写回账本
+def writeback_get(idempotency_key: str) -> dict | None:
+    return q1("""SELECT id, idempotency_key, action_code, status, external_id,
+                        mode, result, before_snapshot
+                 FROM writebacks WHERE idempotency_key = %s""", (idempotency_key,))
+
+
+def writeback_upsert(*, idempotency_key: str, run_id: str, action_code: str,
+                     tenant_id: str, adapter: str, mode: str, status: str,
+                     external_id: str | None, request: dict, result: dict,
+                     before: dict | None, diff_preview: str) -> None:
+    """幂等落库：同一个 key 重复写只更新，不新增（并发安全的唯一入口）。"""
+    x("""INSERT INTO writebacks
+             (idempotency_key, run_id, action_code, tenant_id, adapter, mode,
+              status, external_id, request, result, before_snapshot, diff_preview)
+         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+         ON CONFLICT (idempotency_key) DO UPDATE
+            SET status = EXCLUDED.status,
+                external_id = EXCLUDED.external_id,
+                result = EXCLUDED.result,
+                updated_at = now()""",
+      (idempotency_key, run_id, action_code, tenant_id, adapter, mode, status,
+       external_id, Jsonb(request), Jsonb(result),
+       Jsonb(before) if before is not None else None, diff_preview))
+
+
+def writebacks_for_run(run_id: str) -> list[dict]:
+    return q("""SELECT id, idempotency_key, action_code, status, external_id,
+                       before_snapshot, result, mode, created_at
+                FROM writebacks WHERE run_id = %s ORDER BY id""", (run_id,))
+
+
+def update_writeback(run_id: str, action_code: str, *, status: str,
+                     result: dict | None = None) -> None:
+    x("""UPDATE writebacks SET status = %s, result = COALESCE(%s, result),
+                              updated_at = now()
+         WHERE run_id = %s AND action_code = %s""",
+      (status, Jsonb(result) if result is not None else None, run_id, action_code))

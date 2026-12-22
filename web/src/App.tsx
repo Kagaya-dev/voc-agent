@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   api, fmtTime, STATUS,
-  type Action, type Metrics, type RunDetail, type RunSummary, type Status, type User,
+   type Action, type Metrics, type RunDetail, type RunSummary, type Status, type User,
+   type Writeback,
 } from "./api";
 
 type View = "dash" | "runs" | "actions" | "audit";
@@ -209,7 +210,7 @@ export default function App() {
         {err && <div className="mb-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-sm text-rose-300">{err}</div>}
 
         {selected ? (
-          <RunDetailView key={selected} id={selected} onBack={back} />
+          <RunDetailView key={selected} id={selected} onBack={back} role={user.role} />
         ) : view === "dash" ? (
           <Dashboard metrics={metrics} runs={runs} onOpen={open} />
         ) : view === "runs" ? (
@@ -334,19 +335,48 @@ function RunsTable({ runs, onOpen, bare }: { runs: RunSummary[]; onOpen: (id: st
 }
 
 /* ------------------------------------------------------------------ 详情 */
-function RunDetailView({ id, onBack }: { id: string; onBack: () => void }) {
+function RunDetailView({ id, onBack, role }: {
+  id: string; onBack: () => void; role: User["role"];
+}) {
   const [run, setRun] = useState<RunDetail | null>(null);
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [report, setReport] = useState<string | null>(null);
+  const [wbs, setWbs] = useState<Writeback[]>([]);
+  const [wbBusy, setWbBusy] = useState(false);
+  const [wbMsg, setWbMsg] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try { setRun(await api.run(id)); } catch (e) { setMsg(String(e)); }
   }, [id]);
 
   useEffect(() => { load(); }, [load]);
+  const canWriteback = ["executed", "done"].includes(run?.status ?? "");
+  const loadWb = useCallback(async () => {
+    if (!canWriteback) return;
+    try { setWbs(await api.writebacks(id)); } catch { /* 列表失败不打扰主流程 */ }
+  }, [id, canWriteback]);
+  useEffect(() => { loadWb(); }, [loadWb]);
+
+  const doWriteback = async (dry: boolean) => {
+    setWbBusy(true); setWbMsg(null);
+    try {
+      const r = await api.writeback(id, dry);
+      setWbMsg(`${dry ? "已生成改版单（dry-run）" : "已写入沙箱"}：overall=${r.overall}` +
+        ` · applied=${r.applied} · skipped=${r.skipped}`);
+      await loadWb();
+    } catch (e) { setWbMsg(String(e)); } finally { setWbBusy(false); }
+  };
+  const doRollback = async () => {
+    setWbBusy(true); setWbMsg(null);
+    try {
+      const r = await api.rollback(id);
+      setWbMsg(`已回滚：${r.items.map((i) => `${i.code}→${i.status}`).join("，") || "没有可回滚的记录"}`);
+      await loadWb();
+    } catch (e) { setWbMsg(String(e)); } finally { setWbBusy(false); }
+  };
   useEffect(() => {
     if (!run) return;
     if (!["queued", "running", "awaiting_approval"].includes(run.status)) return;
@@ -508,6 +538,40 @@ function RunDetailView({ id, onBack }: { id: string; onBack: () => void }) {
           )}
         </section>
       </div>
+
+      {canWriteback && (
+        <section className="card">
+          <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+            <h2 className="text-sm font-semibold text-slate-200">写回（执行层）</h2>
+            <span className="text-xs text-slate-500">沙箱适配器 · 幂等 · 可回滚</span>
+          </div>
+          <div className="space-y-3 px-5 py-4">
+            <p className="text-xs leading-relaxed text-slate-400">
+              把已批准的动作落到外部系统。默认 <span className="font-mono text-slate-300">dry-run</span>：
+              只生成改版单、不写后台；写入之后可以回滚（仅 owner）。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button className="btn-ghost" disabled={wbBusy} onClick={() => doWriteback(true)}>生成改版单（dry-run）</button>
+              <button className="btn-ghost" disabled={wbBusy} onClick={() => doWriteback(false)}>写入沙箱</button>
+              {role === "owner" && (
+                <button className="btn-ghost !text-rose-300" disabled={wbBusy} onClick={doRollback}>回滚</button>
+              )}
+            </div>
+            {wbMsg && <div className="rounded-lg border border-line bg-white/[0.03] px-3 py-2 text-xs text-slate-300">{wbMsg}</div>}
+            <div className="divide-y divide-line/60">
+              {wbs.map((w) => (
+                <div key={w.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2 text-xs">
+                  <span className="font-mono text-slate-400">{w.action_code}</span>
+                  <span className={w.status === "failed" ? "text-rose-300" : w.status === "rolled_back" ? "text-slate-400" : "text-emerald-300"}>{w.status}</span>
+                  <span className="text-slate-500">{w.mode} · {w.adapter}</span>
+                  {w.external_id && <span className="font-mono text-slate-500">{w.external_id}</span>}
+                </div>
+              ))}
+              {wbs.length === 0 && <Empty text="还没有写回记录（先审批，再点上面的按钮）" />}
+            </div>
+          </div>
+        </section>
+      )}
 
       <div className="grid gap-5 lg:grid-cols-2 xl:grid-cols-4">
         <section className="card">

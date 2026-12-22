@@ -1,0 +1,62 @@
+name: eval-nightly
+
+# 评测不是写进 README 的一次性动作，是门禁：
+# 每天跑一次 golden set，和上一次比；跌超阈值就红，红了就去看混淆矩阵。
+#
+# 为什么要独立于 ci.yml：
+# - ci.yml 必须免费、快、确定（PR 上每次 push 都跑）；
+# - 这里花钱（30 条 × 一次抽取 ≈ ¥0.3~0.5）、依赖外部模型、结果会漂——
+#   所以按天跑 + 手动可触发，失败只通知、不阻塞合并。
+
+on:
+  schedule:
+    - cron: "17 1 * * *"   # UTC 01:17 = 北京 09:17，上班能看到昨晚的结果
+  workflow_dispatch:
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: voc
+          POSTGRES_PASSWORD: voc
+          POSTGRES_DB: voc
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U voc"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      VOC_DSN: postgresql://voc:voc@127.0.0.1:5432/voc
+      APP_DSN: postgresql://voc:voc@127.0.0.1:5432/voc
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
+      DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: 依赖
+        run: uv sync --frozen
+
+      - name: 建表 + 迁移
+        run: uv run python scripts/migrate.py
+
+      - name: 评测 + 门禁（跑模型，和上次比）
+        run: uv run python scripts/eval_gate.py --run
+
+      - name: 上传评测报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: docs/EVAL.md
+          if-no-files-found: warn

@@ -48,6 +48,11 @@ export interface Metrics {
 
 export interface User { email: string; role: "owner" | "operator" | "viewer"; tenant_id: string; role_label: string }
 
+export interface Writeback {
+  id: number; action_code: string; adapter: string; mode: string; status: string;
+  external_id: string | null; diff_preview: string; created_at?: string;
+}
+
 async function j<T>(r: Response): Promise<T> {
   if (r.status === 401) {
     // 会话过期/未登录：交给 App 统一退回登录页，别让每个页面各写一遍
@@ -73,6 +78,14 @@ export const api = {
   createRun: (b: { asin: string; limit: number; months: number }) => post("/api/runs", b).then(j<{ run_id: string; job_id: string }>),
   approve: (id: string, b: { approved: string[]; rejected: string[]; note: string }) =>
     post(`/api/runs/${id}/approve`, b).then(j<{ job_id: string }>),
+  writebacks: (id: string) => fetch(`/api/runs/${id}/writeback`).then(j<Writeback[]>),
+  writeback: (id: string, dry_run: boolean) =>
+    post(`/api/runs/${id}/writeback`, { dry_run }).then(j<{
+      overall: string; mode: string; applied: number; failed: number; skipped: number;
+    }>),
+  rollback: (id: string) => post(`/api/runs/${id}/rollback`, {}).then(j<{
+    adapter: string; items: { code: string; status: string }[];
+  }>),
   actions: (status = "") => fetch(`/api/actions?status=${status}`).then(j<(Action & { asin: string })[]>),
   audit: () => fetch("/api/audit").then(j<{ actor: string; action: string; entity: string; entity_id: string; at: string }[]>),
   file: (name: string) => fetch(`/api/files/${name}`).then((r) => (r.ok ? r.text() : Promise.reject(new Error("文件不存在")))),

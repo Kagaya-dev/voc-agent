@@ -26,6 +26,8 @@ services:
         condition: service_healthy
     environment: &agent-env
       DATABASE_URL: postgresql://voc:voc@db:5432/voc
+      # 应用连接（受 RLS 约束）：漏了这条就会回落到代码里的 127.0.0.1:55432 默认值
+      APP_DATABASE_URL: postgresql://voc_app:voc_app@db:5432/voc
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
       # 容器里的 127.0.0.1 指向容器自己，模型网关要在宿主上：用 host.docker.internal

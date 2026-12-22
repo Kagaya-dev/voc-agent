@@ -29,6 +29,26 @@ COOKIE = "voc_token"
 ALG = "HS256"
 TTL_HOURS = int(os.getenv("AUTH_TTL_HOURS", "12"))
 SECRET = os.getenv("AUTH_SECRET", "dev-only-change-me")
+MAX_FAILED = int(os.getenv("AUTH_MAX_FAILED", "5"))
+LOCK_MINUTES = int(os.getenv("AUTH_LOCK_MINUTES", "15"))
+MIN_PASSWORD = int(os.getenv("AUTH_MIN_PASSWORD", "8"))
+
+_WEAK = {"password", "12345678", "123456789", "qwerty123", "admin123",
+         "11111111", "aaaaaaaa", "abcdefgh", "p@ssw0rd", "iloveyou"}
+
+
+def validate_password(password: str) -> None:
+    """最朴素的密码策略：长度 + 字母数字 + 常见弱口令。
+
+    没有做"90 天强制改密"：NIST 800-63B 明确不建议周期性改密，
+    真正该做的是撞库检测 + 长度。面试被问"为什么不做复杂度要求"，答这条。
+    """
+    if len(password) < MIN_PASSWORD:
+        raise ValueError(f"密码至少 {MIN_PASSWORD} 位")
+    if password.lower() in _WEAK:
+        raise ValueError("这个密码在常见弱口令表里")
+    if not (any(c.isalpha() for c in password) and any(c.isdigit() for c in password)):
+        raise ValueError("密码要同时含字母和数字")
 
 
 def check_secret() -> None:
@@ -74,6 +94,7 @@ class User:
     tenant_id: str
     email: str
     role: str
+    token_version: int = 0
 
     @property
     def is_admin(self) -> bool:
@@ -85,6 +106,8 @@ def make_token(user: User) -> str:
     payload = {
         "sub": user.id, "tid": user.tenant_id, "email": user.email,
         "role": user.role, "iss": ISSUER,
+        # 会话吊销的关键：JWT 无状态，吊销只能靠"版本号对不上就作废"
+        "tv": user.token_version,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=TTL_HOURS)).timestamp()),
     }
@@ -122,12 +145,17 @@ def current_user(
     from voc_agent import pg  # 延迟导入：auth 被测试单独 import 时不拉库
 
     row = pg.q1("""SELECT id::text, tenant_id, email, role, is_active
+                          , token_version
                    FROM users WHERE id = %s""", (claims.get("sub"),))
     if not row or not row["is_active"]:
         # 用户被停用后，已签发的 token 也立刻失效（这是 JWT 的常见坑）
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "账号不存在或已停用")
+    if int(claims.get("tv", 0)) != int(row["token_version"]):
+        # 改密/踢下线/停用会 +1：旧 token 立刻作废，不用等它过期
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "会话已失效，请重新登录")
     return User(id=row["id"], tenant_id=row["tenant_id"],
-                email=row["email"], role=row["role"])
+                email=row["email"], role=row["role"],
+                token_version=int(row["token_version"]))
 
 
 def require(*roles: str):
