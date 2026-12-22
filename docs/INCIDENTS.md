@@ -184,6 +184,30 @@ ALTER VIEW public.v_run_summary SET (security_invoker = true);
 
 ---
 
+## INC-009 容器里连不上库：环境变量少一条，回落到写成默认值的 localhost（P1）
+
+**发现**：本机镜像重建后，页面加载出 `Error: Internal Server Error`，但 `/api/health` 说
+`{"ok":true,"db":true}`——健康检查连的是**属主连接**，报错的是**租户连接**。
+
+**根因**：`pg.py` 里 `DATABASE_URL` / `APP_DATABASE_URL` **都有默认值**
+（`postgresql://voc:voc@127.0.0.1:55432/voc`，是本机开发用的端口映射）。`docker-compose.yml` 只注入了
+`DATABASE_URL=...@db:5432`，**漏了 `APP_DATABASE_URL`**——于是容器内请求回落到 `127.0.0.1:55432`，
+在容器里那是它自己，不是数据库。
+
+**为什么难发现**：① 健康检查用属主池，是通的；② 只有走 `tenant()` 的接口（`/api/metrics`、`/api/runs`）才挂；
+③ 错误信息是 `PoolTimeout: connection refused`，不带"你用的是哪条 DSN"。
+
+**修复**：compose 的公共 env 段补 `APP_DATABASE_URL: postgresql://voc_app:voc_app@db:5432/voc`。
+
+**防复发**（比修复更重要）：
+
+1. **配置默认值要"本地可跑、线上明显错"**：默认值指向 `127.0.0.1` 没错，但要在启动日志里打印
+   `database host = ...`——容器启动时一眼能看出来。
+2. 健康检查要覆盖**两条 DSN**（属主 + 应用），否则 `db:true` 是假阳性。
+3. 部署后冒烟必须走一次**带租户的**接口，而不是只看 `/api/health`。
+
+**遗留**：启动日志目前不打印 DSN host（已列入 TODO）。
+
 ## 复盘模板（以后照着填）
 
 ```
